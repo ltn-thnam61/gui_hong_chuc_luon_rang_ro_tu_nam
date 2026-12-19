@@ -1784,6 +1784,7 @@
     });
 
     // 8. Nhạc nền MP3 tích hợp sẵn: Bâng Khuâng - JustaTee
+    // Dùng Web Audio API (GainNode) để hạ/tăng âm lượng mượt cả trên iPhone/iOS Safari
     const bgMusic = document.getElementById('bg-music');
     const toggleMusicBtn = document.getElementById('toggle-music-btn');
     const musicLabel = document.getElementById('music-label');
@@ -1794,6 +1795,45 @@
 
     const TARGET_VOLUME = 0.55;
     let fadeTimer = null;
+    let bgAudioCtx = null;
+    let bgGainNode = null;
+    let bgSourceNode = null;
+    let bgCurrentGain = TARGET_VOLUME;
+
+    function ensureBgAudioGraph() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx || !bgMusic) return false;
+      try {
+        if (!bgAudioCtx) {
+          bgAudioCtx = new AudioCtx();
+          bgSourceNode = bgAudioCtx.createMediaElementSource(bgMusic);
+          bgGainNode = bgAudioCtx.createGain();
+          bgGainNode.gain.setValueAtTime(bgCurrentGain, bgAudioCtx.currentTime);
+          bgSourceNode.connect(bgGainNode);
+          bgGainNode.connect(bgAudioCtx.destination);
+          // Trên desktop giữ nguyên bgMusic.volume = 1 để GainNode toàn quyền kiểm soát
+          bgMusic.volume = 1;
+        }
+        if (bgAudioCtx.state === 'suspended') {
+          bgAudioCtx.resume().catch(() => {});
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function setBgGainImmediate(val) {
+      const clamped = Math.max(0, Math.min(1, val));
+      bgCurrentGain = clamped;
+      if (bgGainNode && bgAudioCtx) {
+        const now = bgAudioCtx.currentTime;
+        bgGainNode.gain.cancelScheduledValues(now);
+        bgGainNode.gain.setValueAtTime(clamped, now);
+      } else if (bgMusic) {
+        try { bgMusic.volume = clamped; } catch (_) {}
+      }
+    }
 
     function updateMusicUI(isPlaying) {
       musicFloatingPill.classList.toggle('music-playing', isPlaying);
@@ -1811,26 +1851,13 @@
     }
 
     function fadeInVolume() {
-      if (fadeTimer) clearInterval(fadeTimer);
-      bgMusic.volume = 0.05;
-      fadeTimer = setInterval(() => {
-        if (bgMusic.paused) {
-          clearInterval(fadeTimer);
-          fadeTimer = null;
-          return;
-        }
-        const next = Math.min(TARGET_VOLUME, bgMusic.volume + 0.05);
-        bgMusic.volume = next;
-        if (next >= TARGET_VOLUME) {
-          clearInterval(fadeTimer);
-          fadeTimer = null;
-        }
-      }, 90);
+      rampBgMusicVolume(TARGET_VOLUME, 1200);
     }
 
     function playBgMusic(withFade) {
       if (!bgMusic) return;
-      bgMusic.volume = withFade ? 0.05 : TARGET_VOLUME;
+      ensureBgAudioGraph();
+      setBgGainImmediate(withFade ? 0.05 : TARGET_VOLUME);
       const playPromise = bgMusic.play();
       if (playPromise && typeof playPromise.then === 'function') {
         playPromise.then(() => {
@@ -1854,6 +1881,10 @@
         if (fadeTimer) {
           clearInterval(fadeTimer);
           fadeTimer = null;
+        }
+        if (duckFadeTimer) {
+          clearInterval(duckFadeTimer);
+          duckFadeTimer = null;
         }
         bgMusic.pause();
         updateMusicUI(false);
@@ -2068,7 +2099,7 @@
     voiceShareBtn.addEventListener('click', shareRecording);
     voiceResetBtn.addEventListener('click', resetRecording);
 
-    // 10. Đoạn ghi âm của Nam + tự hạ nhạc nền còn 7% rồi to dần đều về mặc định
+    // 10. Đoạn ghi âm của Nam + tự hạ nhạc nền còn 5% (Web Audio GainNode - chạy tốt cả trên iPhone!)
     const namVoiceAudio = document.getElementById('nam-voice-audio');
     const namVoicePlayBtn = document.getElementById('nam-voice-play-btn');
     const namVoiceLabel = document.getElementById('nam-voice-label');
@@ -2078,7 +2109,7 @@
     const namVoiceProgressBar = document.getElementById('nam-voice-progress-bar');
     const namVoiceDuckNote = document.getElementById('nam-voice-duck-note');
 
-    const DUCK_VOLUME = 0.07; // 7% âm lượng khi nghe ghi âm
+    const DUCK_VOLUME = 0.05; // 5% âm lượng khi nghe ghi âm
     const FADE_OUT_TAIL_SEC = 3.5; // gần hết ghi âm thì bắt đầu tăng nhạc lại dần đều
     let duckFadeTimer = null;
     let isDucking = false;
@@ -2102,6 +2133,7 @@
 
     function rampBgMusicVolume(targetVol, durationMs) {
       if (!bgMusic) return;
+      const clampedTarget = Math.max(0, Math.min(1, targetVol));
       if (fadeTimer) {
         clearInterval(fadeTimer);
         fadeTimer = null;
@@ -2110,10 +2142,23 @@
         clearInterval(duckFadeTimer);
         duckFadeTimer = null;
       }
-      const startVol = bgMusic.volume;
-      const diff = targetVol - startVol;
+
+      if (bgGainNode && bgAudioCtx && bgAudioCtx.state === 'running') {
+        const now = bgAudioCtx.currentTime;
+        const durSec = Math.max(0.05, durationMs / 1000);
+        const startVal = bgCurrentGain;
+        bgGainNode.gain.cancelScheduledValues(now);
+        bgGainNode.gain.setValueAtTime(startVal, now);
+        bgGainNode.gain.linearRampToValueAtTime(clampedTarget, now + durSec);
+        bgCurrentGain = clampedTarget;
+        return;
+      }
+
+      // Dự phòng nếu trình duyệt không tạo được AudioContext
+      const startVol = bgCurrentGain;
+      const diff = clampedTarget - startVol;
       if (Math.abs(diff) < 0.005) {
-        bgMusic.volume = targetVol;
+        setBgGainImmediate(clampedTarget);
         return;
       }
       const steps = Math.max(10, Math.round(durationMs / 60));
@@ -2123,7 +2168,7 @@
         currentStep += 1;
         const t = Math.min(1, currentStep / steps);
         const eased = startVol + diff * t;
-        bgMusic.volume = Math.max(0, Math.min(1, eased));
+        setBgGainImmediate(eased);
         if (currentStep >= steps) {
           clearInterval(duckFadeTimer);
           duckFadeTimer = null;
@@ -2133,9 +2178,10 @@
 
     function duckMusicDown() {
       if (!bgMusic || bgMusic.paused) return;
+      ensureBgAudioGraph();
       isDucking = true;
       restoredNearEnd = false;
-      rampBgMusicVolume(DUCK_VOLUME, 950);
+      rampBgMusicVolume(DUCK_VOLUME, 900);
       namVoiceDuckNote.classList.remove('hidden');
     }
 
@@ -2145,6 +2191,7 @@
       if (!isDucking) return;
       isDucking = false;
       if (!bgMusic.paused) {
+        ensureBgAudioGraph();
         rampBgMusicVolume(TARGET_VOLUME, durationMs || 2200);
       }
     }
@@ -2192,6 +2239,8 @@
     });
 
     namVoicePlayBtn.addEventListener('click', () => {
+      // Đánh thức AudioContext ngay trong thao tác chạm của người dùng trên iOS
+      ensureBgAudioGraph();
       if (namVoiceAudio.paused) {
         namVoiceAudio.play().catch(() => {
           showToast('Bấm lại lần nữa để phát ghi âm của Nam nhé!');
@@ -2202,6 +2251,7 @@
     });
 
     namVoiceProgressWrap.addEventListener('click', (e) => {
+      ensureBgAudioGraph();
       const rect = namVoiceProgressWrap.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       if (isFinite(namVoiceAudio.duration) && namVoiceAudio.duration > 0) {
